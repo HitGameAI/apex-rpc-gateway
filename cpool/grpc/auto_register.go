@@ -89,13 +89,14 @@ func (r *AutoRegisterResult) Summary() string {
 // reflectionRegistry 存储 reflection 发现的服务和 proto 文件
 var reflectionRegistry = &struct {
 	mu          sync.RWMutex
-	services    map[string][]ReflectionServiceInfo // serviceName -> services
-	files       *protoregistry.Files               // proto 文件注册表（指向 GlobalFiles）
-	fileHashes  map[string]string                  // fileName -> SHA256 hex，用于检测版本不一致
+	services    map[string][]ReflectionServiceInfo             // serviceName -> services
+	files       *protoregistry.Files                           // 可替换的 dynamicFiles（优先于 GlobalFiles）
+	fileProtos  map[string]*descriptorpb.FileDescriptorProto   // 最新 reflection 快照
+	fileHashes  map[string]string                              // fileName -> SHA256 hex，用于检测版本不一致
 	initialized bool
 }{
 	services:   make(map[string][]ReflectionServiceInfo),
-	files:      protoregistry.GlobalFiles,
+	fileProtos: make(map[string]*descriptorpb.FileDescriptorProto),
 	fileHashes: make(map[string]string),
 }
 
@@ -131,6 +132,8 @@ func GetRoutes() []HTTPRoute {
 func ClearRegistry() {
 	reflectionRegistry.mu.Lock()
 	reflectionRegistry.services = make(map[string][]ReflectionServiceInfo)
+	reflectionRegistry.files = nil
+	reflectionRegistry.fileProtos = make(map[string]*descriptorpb.FileDescriptorProto)
 	reflectionRegistry.fileHashes = make(map[string]string)
 	reflectionRegistry.initialized = false
 	reflectionRegistry.mu.Unlock()
@@ -198,24 +201,21 @@ func initAllConnections(ctx context.Context, healthChecker *HealthChecker, clien
 // Reflection 服务发现
 // =============================================================================
 
-// registerFileDescriptors 注册未在 GlobalFiles 中的 FileDescriptorProto
-// 业务 import 的 proto 包已在 GlobalFiles 中，跳过；只注册 reflection 获取的新文件
-// 多趟注册解决文件间依赖顺序问题（被依赖的文件需先注册），用 recover 防 panic
-// 返回新注册数、跳过数和版本不一致数
+// registerFileDescriptors 合并 reflection 快照并重建可替换的 dynamicFiles。
+// 同时尽力把「GlobalFiles 中尚不存在」的文件补注册进去（供其他路径使用）。
 //
-// 版本不一致检测：通过比较 FileDescriptorProto 的 SHA256 哈希判断 reflection 获取的
-// proto 文件是否与上次注册的版本相同。若不一致，说明服务发版后 proto 定义已变更，
-// 但 protoregistry.GlobalFiles/GlobalTypes 不可变（无 Unregister API），运行时无法
-// 热替换，只能告警提示重启网关进程以加载新版本
+// 关键：动态 HTTP handler 优先使用 dynamicFiles。即使 GlobalFiles 里已有同名但
+// 旧版本的静态 proto（或历史 reflection 注册），也能在不重启的情况下切到 Core
+// 当前 reflection 描述符，避免 Int32Value↔optional int32 这类线格式静默丢字段。
+// 返回：写入 dynamicFiles 的文件数、GlobalFiles 跳过数、与上次哈希不一致数。
 func registerFileDescriptors(fileDescriptors map[string]*descriptorpb.FileDescriptorProto) (registered, skipped, mismatched int) {
 	if len(fileDescriptors) == 0 {
 		return
 	}
 
-	// 预计算所有文件的哈希，用于版本一致性检测
 	type fileEntry struct {
 		fdp  *descriptorpb.FileDescriptorProto
-		hash string // 空串表示计算失败（降级为原逻辑，不检测）
+		hash string
 	}
 	entries := make(map[string]*fileEntry, len(fileDescriptors))
 	for name, fdp := range fileDescriptors {
@@ -226,64 +226,54 @@ func registerFileDescriptors(fileDescriptors map[string]*descriptorpb.FileDescri
 		entries[name] = &fileEntry{fdp: fdp, hash: hash}
 	}
 
-	// 第一趟：过滤已在 GlobalFiles 中的文件，同时检测版本不一致
-	remaining := make(map[string]*descriptorpb.FileDescriptorProto, len(entries))
 	reflectionRegistry.mu.Lock()
 	for name, entry := range entries {
-		if _, err := protoregistry.GlobalFiles.FindFileByPath(name); err == nil {
-			// 文件已在 GlobalFiles 中
-			storedHash, hasStored := reflectionRegistry.fileHashes[name]
-			if entry.hash != "" {
-				if hasStored && storedHash != entry.hash {
-					// 版本不一致：已注册的 proto 文件与 reflection 获取的版本不同
-					mismatched++
-					gwglobal.LOGGER.Error("⚠️ proto 文件版本不一致: %s (已注册: %.8s, 当前: %.8s)，GlobalFiles 不可变，请重启网关以加载新版本",
-						name, storedHash, entry.hash)
-				}
-				// 更新哈希基准（即使不一致也更新，避免重复告警同一文件）
-				reflectionRegistry.fileHashes[name] = entry.hash
-			}
-			skipped++
-			continue
+		storedHash, hasStored := reflectionRegistry.fileHashes[name]
+		if entry.hash != "" && hasStored && storedHash != entry.hash {
+			mismatched++
+			gwglobal.LOGGER.Warn("proto 文件版本变更: %s (旧: %.8s, 新: %.8s)，将用 reflection 快照重建 dynamicFiles",
+				name, storedHash, entry.hash)
 		}
-		remaining[name] = entry.fdp
-		// 预存哈希，注册成功后即为后续比对的基准版本
+		reflectionRegistry.fileProtos[name] = entry.fdp
 		if entry.hash != "" {
 			reflectionRegistry.fileHashes[name] = entry.hash
 		}
 	}
+	snapshot := make(map[string]*descriptorpb.FileDescriptorProto, len(reflectionRegistry.fileProtos))
+	for name, fdp := range reflectionRegistry.fileProtos {
+		snapshot[name] = fdp
+	}
 	reflectionRegistry.mu.Unlock()
 
-	// 后续趟：反复尝试注册，每趟注册依赖已满足的文件，直到无进展
-	for len(remaining) > 0 {
-		progress := false
-		for name, fdp := range remaining {
-			ok := func() (succeeded bool) {
-				defer func() { _ = recover() }()
-				fd, err := protodesc.NewFile(fdp, protoregistry.GlobalFiles)
-				if err != nil {
-					return false
-				}
-				if err := protoregistry.GlobalFiles.RegisterFile(fd); err != nil {
-					return false
-				}
-				// 同时注册类型到 GlobalTypes，使 grpc-gateway 的 PopulateFieldFromPath
-				// 等函数能通过 protoregistry.GlobalTypes.FindEnumByName 查找到动态加载的枚举
-				registerFileTypes(fd)
-				return true
-			}()
-			if ok {
-				registered++
-				delete(remaining, name)
-				progress = true
-			}
+	dynamicFiles, dynamicRegistered, rebuildErr := rebuildDynamicFiles(snapshot)
+	if rebuildErr != nil {
+		gwglobal.LOGGER.Error("rebuildDynamicFiles 失败: %v（仍保留已成功注册的文件）", rebuildErr)
+	}
+	reflectionRegistry.mu.Lock()
+	reflectionRegistry.files = dynamicFiles
+	reflectionRegistry.mu.Unlock()
+	registered = dynamicRegistered
+
+	// 兼容路径：GlobalFiles 中没有的文件继续补注册（不可替换，仅补齐缺失）
+	for name, entry := range entries {
+		if _, err := protoregistry.GlobalFiles.FindFileByPath(name); err == nil {
+			skipped++
+			continue
 		}
-		if !progress {
-			// 剩余文件存在无法解析的依赖，跳过并记录
-			for name := range remaining {
-				gwglobal.LOGGER.Warn("registerFileDescriptors: 文件 %s 依赖未注册，跳过", name)
+		ok := func() (succeeded bool) {
+			defer func() { _ = recover() }()
+			fd, err := protodesc.NewFile(entry.fdp, protoregistry.GlobalFiles)
+			if err != nil {
+				return false
 			}
-			break
+			if err := protoregistry.GlobalFiles.RegisterFile(fd); err != nil {
+				return false
+			}
+			registerFileTypes(fd)
+			return true
+		}()
+		if !ok {
+			gwglobal.LOGGER.Warn("registerFileDescriptors: GlobalFiles 补注册 %s 失败（dynamicFiles 已优先）", name)
 		}
 	}
 	return
@@ -392,19 +382,18 @@ func DiscoverAllServices(ctx context.Context, clients map[string]*gwconfig.GRPCC
 
 	wg.Wait()
 
-	// Phase 2: 注册未在 GlobalFiles 中的 FileDescriptorProto
+	// Phase 2: 合并 reflection 快照并重建 dynamicFiles（优先于 GlobalFiles）
 	registered, skipped, mismatched := registerFileDescriptors(allFileDescriptors)
 
 	reflectionRegistry.mu.Lock()
 	reflectionRegistry.services = servicesMap
-	reflectionRegistry.files = protoregistry.GlobalFiles
 	reflectionRegistry.initialized = true
 	reflectionRegistry.mu.Unlock()
 
 	if mismatched > 0 {
-		gwglobal.LOGGER.ErrorContext(ctx, "⚠️ reflection: 检测到 %d 个 proto 文件版本不一致，请重启网关以加载新版本", mismatched)
+		gwglobal.LOGGER.WarnContext(ctx, "reflection: 检测到 %d 个 proto 文件版本变更，已用最新 reflection 快照重建 dynamicFiles", mismatched)
 	}
-	gwglobal.LOGGER.InfoContext(ctx, "✅ reflection: 新注册 %d 个 proto 文件，跳过 %d 个已注册文件，发现 %d 个服务组", registered, skipped, len(servicesMap))
+	gwglobal.LOGGER.InfoContext(ctx, "✅ reflection: dynamicFiles 注册 %d 个 proto 文件，GlobalFiles 跳过 %d 个，发现 %d 个服务组", registered, skipped, len(servicesMap))
 }
 
 // discoverServices 通过 gRPC Server Reflection 发现单个 gRPC server 的所有服务
@@ -543,16 +532,11 @@ func registerClientHandlers(ctx context.Context, mux *runtime.ServeMux, serviceN
 	}
 
 	for _, svcInfo := range svcInfos {
-		// 查找 ServiceDescriptor
+		// 优先从 reflection dynamicFiles 查找，避免卡在 GlobalFiles 旧版本描述符
 		fullName := protoreflect.FullName(svcInfo.ServiceName)
-		desc, err := protoregistry.GlobalFiles.FindDescriptorByName(fullName)
+		svcDesc, err := findServiceDescriptor(fullName)
 		if err != nil {
 			gwglobal.LOGGER.WarnContext(ctx, "查找 ServiceDescriptor %s 失败: %v", fullName, err)
-			continue
-		}
-
-		svcDesc, ok := desc.(protoreflect.ServiceDescriptor)
-		if !ok {
 			continue
 		}
 
@@ -618,14 +602,9 @@ func RegisterDynamicHandlers(
 				defer wg.Done()
 
 				fullName := protoreflect.FullName(svcName)
-				desc, err := protoregistry.GlobalFiles.FindDescriptorByName(fullName)
+				svcDesc, err := findServiceDescriptor(fullName)
 				if err != nil {
 					gwglobal.LOGGER.WarnContext(ctx, "查找 ServiceDescriptor %s 失败: %v", fullName, err)
-					return
-				}
-
-				svcDesc, ok := desc.(protoreflect.ServiceDescriptor)
-				if !ok {
 					return
 				}
 
@@ -704,19 +683,18 @@ func rediscoverAndRegisterOnce(ctx context.Context, mux *runtime.ServeMux, servi
 		return fmt.Errorf("重新发现服务 %s 失败: %w", serviceName, err)
 	}
 
-	// 2. 注册 FileDescriptorProto
+	// 2. 合并 FileDescriptorProto 并重建 dynamicFiles
 	registered, skipped, mismatched := registerFileDescriptors(fileCache)
 	if mismatched > 0 {
-		gwglobal.LOGGER.ErrorContext(ctx, "⚠️ reflection: 服务 %s 检测到 %d 个 proto 文件版本不一致，请重启网关以加载新版本",
+		gwglobal.LOGGER.WarnContext(ctx, "reflection: 服务 %s 检测到 %d 个 proto 文件版本变更，已重建 dynamicFiles",
 			serviceName, mismatched)
 	}
-	gwglobal.LOGGER.InfoContext(ctx, "✅ reflection: 服务 %s 新注册 %d 个 proto 文件，跳过 %d 个已注册文件，发现 %d 个 gRPC 服务",
+	gwglobal.LOGGER.InfoContext(ctx, "✅ reflection: 服务 %s dynamicFiles 注册 %d 个 proto 文件，GlobalFiles 跳过 %d 个，发现 %d 个 gRPC 服务",
 		serviceName, registered, skipped, len(services))
 
-	// 3. 更新 reflectionRegistry
+	// 3. 更新 reflectionRegistry 服务列表
 	reflectionRegistry.mu.Lock()
 	reflectionRegistry.services[serviceName] = services
-	reflectionRegistry.files = protoregistry.GlobalFiles
 	reflectionRegistry.initialized = true
 	reflectionRegistry.mu.Unlock()
 
